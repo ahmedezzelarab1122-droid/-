@@ -146,7 +146,7 @@ function scheduleDailyEmail() {
 
 async function connectMongo() {
   try {
-    mongoClient = new MongoClient(MONGO_URI);
+    mongoClient = new MongoClient(MONGO_URI, { serverSelectionTimeoutMS: 8000 });
     await mongoClient.connect();
     db = mongoClient.db('kayan_expenses');
     console.log('✅ MongoDB connected');
@@ -407,6 +407,10 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET,POST,DELETE,PATCH', 'Access-Control-Allow-Headers': 'Content-Type' });
     return res.end();
   }
+  if (!db && pathname.startsWith('/api/') && pathname !== '/api/ping') {
+    res.writeHead(503, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Retry-After': '5' });
+    return res.end(JSON.stringify({ error: 'قاعدة البيانات قيد الاتصال، حاول بعد لحظات' }));
+  }
   if (pathname === '/api/login' && req.method === 'POST') {
     try {
       const { role, password, supId } = await parseBody(req);
@@ -510,6 +514,7 @@ const server = http.createServer(async (req, res) => {
       // تكرار: رفض فقط لو نفس رقم الفاتورة + نفس التاريخ + نفس المبلغ معاً
       if (body.invoiceNo && body.invoiceNo.trim() && body.total && body.date) {
         const dup = data.entries.find(e =>
+          e.status !== 'rejected' &&
           e.invoiceNo && normalize(e.invoiceNo) === normalize(body.invoiceNo) &&
           e.date === body.date &&
           Math.abs((e.total||0)-(body.total||0)) < 0.5
@@ -518,6 +523,15 @@ const server = http.createServer(async (req, res) => {
       }
     }
     const entry = { ...body, id: data.nextId++ };
+    // لو ما فيه محاسب في النظام، تنتقل فاتورة المشرف مباشرة للمدير
+    if (entry.status === 'pending_acc') {
+      try {
+        const cfgA = db ? await db.collection('config').findOne({ _id: 'main' }) : null;
+        if (!((cfgA && cfgA.accountants && cfgA.accountants.length) || (cfgA && cfgA.accountant))) {
+          entry.status = 'pending_mgr'; entry.accDecision = 'skipped';
+        }
+      } catch (e) {}
+    }
     if (body.b64Image) {
       const isPdf = body.isPdf || false;
       try { entry.imageUrl = await uploadToCloudinary(body.b64Image, isPdf); entry.isPdf = isPdf; }
@@ -527,6 +541,42 @@ const server = http.createServer(async (req, res) => {
     await addEntry(entry);
     await saveConfig(data);
     return sendJSON(res, { ok: true, entry });
+  }
+  // ── مراجعة فواتير المشرفين: محاسب ثم مدير ──
+  if (pathname.match(/^\/api\/entries\/\d+\/review$/) && req.method === 'POST') {
+    try {
+      const id = parseInt(pathname.split('/')[3]);
+      const b = await parseBody(req);
+      if (!db) return sendJSON(res, { error: 'قاعدة البيانات غير متصلة' }, 503);
+      const e = await db.collection('entries').findOne({ id });
+      if (!e) return sendJSON(res, { error: 'الفاتورة غير موجودة' }, 404);
+      const now = new Date().toISOString();
+      const reason = (b.reason || '').toString().trim();
+      const rejecting = b.decision === 'reject';
+      if (rejecting && !reason) return sendJSON(res, { error: 'سبب الرفض مطلوب' }, 400);
+      let fields;
+      if (b.stage === 'acc') {
+        if (e.status !== 'pending_acc') return sendJSON(res, { error: 'تمت مراجعة هذه الفاتورة مسبقاً', status: e.status }, 409);
+        fields = { status: 'pending_mgr', accDecision: rejecting ? 'rejected' : 'approved', accReason: rejecting ? reason : '', accBy: b.by || '', accAt: now };
+      } else if (b.stage === 'mgr') {
+        if (e.status !== 'pending_mgr') return sendJSON(res, { error: 'تمت مراجعة هذه الفاتورة مسبقاً', status: e.status }, 409);
+        fields = rejecting
+          ? { status: 'rejected', mgrDecision: 'rejected', mgrReason: reason, mgrBy: b.by || '', mgrAt: now, rejectedBy: 'mgr', rejectReason: reason }
+          : { status: 'approved', mgrDecision: 'approved', mgrReason: '', mgrBy: b.by || '', mgrAt: now };
+      } else return sendJSON(res, { error: 'مرحلة غير معروفة' }, 400);
+      await db.collection('entries').updateOne({ id }, { $set: fields });
+      _cache = null;
+      return sendJSON(res, { ok: true, status: fields.status });
+    } catch (err) { return sendJSON(res, { error: err.message }, 500); }
+  }
+  if (pathname.match(/^\/api\/entries\/\d+\/resubmitted$/) && req.method === 'POST') {
+    try {
+      const id = parseInt(pathname.split('/')[3]);
+      const b = await parseBody(req);
+      await updateEntry(id, { resubmitted: true, resubmittedAs: b.newId || null });
+      _cache = null;
+      return sendJSON(res, { ok: true });
+    } catch (err) { return sendJSON(res, { error: err.message }, 500); }
   }
   if (pathname.match(/\/api\/entries\/\d+\/reject/) && req.method === 'POST') {
     const id = parseInt(pathname.split('/')[3]);
@@ -1093,6 +1143,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(xml);
     } catch(e){ return sendJSON(res, { error: e.message }, 500); }
   }
+  if (pathname === '/api/ping') { res.writeHead(200, { 'Content-Type': 'text/plain' }); return res.end('ok'); }
   if (pathname === '/manifest.json') {
     const f = path.join(__dirname, 'manifest.json');
     if (fs.existsSync(f)) { res.writeHead(200, { 'Content-Type': 'application/manifest+json' }); return res.end(fs.readFileSync(f, 'utf8')); }
@@ -1145,6 +1196,14 @@ const server = http.createServer(async (req, res) => {
  }
 });
 
-connectMongo().then(() => {
-  server.listen(PORT, () => console.log(`✅ Server on port ${PORT}`));
-});
+// افتح المنفذ فوراً (حتى لا يرجع Render خطأ 503)، ثم اتصل بقاعدة البيانات مع إعادة المحاولة
+server.listen(PORT, () => console.log(`✅ Server on port ${PORT}`));
+(async function connectWithRetry() {
+  while (!db) {
+    await connectMongo();
+    if (!db) {
+      console.error('⏳ إعادة محاولة الاتصال بـ MongoDB بعد 10 ثوانٍ...');
+      await new Promise(r => setTimeout(r, 10000));
+    }
+  }
+})();
