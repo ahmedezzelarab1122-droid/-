@@ -522,7 +522,10 @@ const server = http.createServer(async (req, res) => {
         if (dup) return sendJSON(res, { error: `⚠️ فاتورة مكررة — رقم: ${body.invoiceNo} | تاريخ: ${body.date} | مسجلة مسبقاً` });
       }
     }
-    const entry = { ...body, id: data.nextId++ };
+    let _newId = data.nextId || 1;
+    while (data.entries.some(x => x.id === _newId)) _newId++;
+    data.nextId = _newId + 1;
+    const entry = { ...body, id: _newId };
     // لو ما فيه محاسب في النظام، تنتقل فاتورة المشرف مباشرة للمدير
     if (entry.status === 'pending_acc') {
       try {
@@ -548,25 +551,29 @@ const server = http.createServer(async (req, res) => {
       const id = parseInt(pathname.split('/')[3]);
       const b = await parseBody(req);
       if (!db) return sendJSON(res, { error: 'قاعدة البيانات غير متصلة' }, 503);
-      const e = await db.collection('entries').findOne({ id });
-      if (!e) return sendJSON(res, { error: 'الفاتورة غير موجودة' }, 404);
+      const wantStatus = b.stage === 'acc' ? 'pending_acc' : 'pending_mgr';
+      // نبحث بالرقم + الحالة معاً (حتى لا يتعارض مع فاتورة قديمة بنفس الرقم)
+      const e = await db.collection('entries').findOne({ id, status: wantStatus });
+      if (!e) {
+        const any = await db.collection('entries').findOne({ id });
+        if (!any) return sendJSON(res, { error: 'الفاتورة غير موجودة' }, 404);
+        return sendJSON(res, { error: 'تمت مراجعة هذه الفاتورة مسبقاً', status: any.status }, 409);
+      }
       const now = new Date().toISOString();
       const reason = (b.reason || '').toString().trim();
       const rejecting = b.decision === 'reject';
       if (rejecting && !reason) return sendJSON(res, { error: 'سبب الرفض مطلوب' }, 400);
       let fields;
       if (b.stage === 'acc') {
-        if (e.status !== 'pending_acc') return sendJSON(res, { error: 'تمت مراجعة هذه الفاتورة مسبقاً', status: e.status }, 409);
         fields = { status: 'pending_mgr', accDecision: rejecting ? 'rejected' : 'approved', accReason: rejecting ? reason : '', accBy: b.by || '', accAt: now };
       } else if (b.stage === 'mgr') {
-        if (e.status !== 'pending_mgr') return sendJSON(res, { error: 'تمت مراجعة هذه الفاتورة مسبقاً', status: e.status }, 409);
         fields = rejecting
           ? { status: 'rejected', mgrDecision: 'rejected', mgrReason: reason, mgrBy: b.by || '', mgrAt: now, rejectedBy: 'mgr', rejectReason: reason }
           : { status: 'approved', mgrDecision: 'approved', mgrReason: '', mgrBy: b.by || '', mgrAt: now };
       } else return sendJSON(res, { error: 'مرحلة غير معروفة' }, 400);
-      await db.collection('entries').updateOne({ id }, { $set: fields });
+      await db.collection('entries').updateOne({ id, status: wantStatus }, { $set: fields });
       _cache = null;
-      return sendJSON(res, { ok: true, status: fields.status });
+      return sendJSON(res, { ok: true, status: fields.status, fields });
     } catch (err) { return sendJSON(res, { error: err.message }, 500); }
   }
   if (pathname.match(/^\/api\/entries\/\d+\/resubmitted$/) && req.method === 'POST') {
