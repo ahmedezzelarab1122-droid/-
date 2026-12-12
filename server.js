@@ -12,16 +12,11 @@ process.on('unhandledRejection', (reason) => {
 });
 
 const PORT = process.env.PORT || 10000;
-// 🔒 كل الأسرار تُقرأ من متغيرات البيئة في Render فقط (Environment) — لا تكتب أي سر داخل الكود
 const CLOUDINARY_CLOUD = process.env.CLOUDINARY_CLOUD || 'dqgjqmwpy';
+const CLOUDINARY_KEY = process.env.CLOUDINARY_KEY || '458945749658771';
+const CLOUDINARY_SECRET = process.env.CLOUDINARY_SECRET || 'kmhpQlDaDsfxi04i5L7MZvvQCGl';
 const API_KEY = process.env.ANTHROPIC_API_KEY || '';
-const MONGO_URI = process.env.MONGO_URI || '';
-if (!MONGO_URI) console.error('❌ MONGO_URI غير موجود في Environment على Render — لن يتصل السيرفر بقاعدة البيانات');
-const crypto = require('crypto');
-// مفتاح توقيع الجلسات: ضعه في Render باسم SESSION_SECRET (أي نص طويل عشوائي)
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.createHash('sha256').update('kayan-session|' + MONGO_URI).digest('hex');
-// مفتاح قراءة فقط للموظفين الافتراضيين (مكتب كيان وبناء): ضعه في Render باسم SERVICE_KEY
-const SERVICE_KEY = process.env.SERVICE_KEY || '';
+const MONGO_URI = process.env.MONGO_URI || 'mongodb+srv://ahmedezzelarab1122_db_user:XmRn0IGTCCtgXFKn@cluster0.ukmtckx.mongodb.net/kayan_expenses?appName=Cluster0';
 const { MongoClient } = require('mongodb');
 let mongoClient = null;
 let db = null;
@@ -81,12 +76,11 @@ setTimeout(function scheduleBackup() {
 
 // ── EMAIL BACKUP ─────────────────────────────────────
 const EMAIL_USER = process.env.EMAIL_USER || 'ahmed.ezzelarab1122@gmail.com';
-const EMAIL_PASS = process.env.EMAIL_PASS || '';
+const EMAIL_PASS = process.env.EMAIL_PASS || 'vervgkrdmdgxeemi';
 const EMAIL_TO   = process.env.EMAIL_TO   || 'ahmed.ezzelarab1122@gmail.com';
 
 async function sendBackupEmail() {
   if (!db) return;
-  if (!EMAIL_PASS) { console.error('❌ EMAIL_PASS غير موجود في Environment — تم تخطي النسخة الاحتياطية بالإيميل'); return; }
   try {
     const nodemailer = require('nodemailer');
     const cfg = await db.collection('config').findOne({_id:'main'});
@@ -152,7 +146,6 @@ function scheduleDailyEmail() {
 
 async function connectMongo() {
   try {
-    if (!MONGO_URI) throw new Error('MONGO_URI غير موجود');
     mongoClient = new MongoClient(MONGO_URI, { serverSelectionTimeoutMS: 8000 });
     await mongoClient.connect();
     db = mongoClient.db('kayan_expenses');
@@ -397,43 +390,6 @@ function sendJSON(res, data, status = 200) {
   res.end(JSON.stringify(data));
 }
 
-// ── 🔒 الجلسات والصلاحيات ─────────────────────────────
-// بعد تسجيل الدخول يحفظ السيرفر "كوكي" موقّعة في المتصفح، والمتصفح يرسلها تلقائياً مع كل طلب.
-const SESSION_DAYS = 30;
-const b64u = s => Buffer.from(s).toString('base64').replace(/=+$/,'').replace(/\+/g,'-').replace(/\//g,'_');
-const sign = s => crypto.createHmac('sha256', SESSION_SECRET).update(s).digest('base64').replace(/=+$/,'').replace(/\+/g,'-').replace(/\//g,'_');
-function makeToken(p) {
-  const body = b64u(JSON.stringify({ role: p.role, name: p.name || '', supId: p.supId || null, accId: p.accId || null, exp: Date.now() + SESSION_DAYS * 864e5 }));
-  return body + '.' + sign(body);
-}
-function readToken(t) {
-  if (!t || t.indexOf('.') < 0) return null;
-  const [body, sig] = t.split('.');
-  const good = sign(body);
-  if (!sig || sig.length !== good.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(good))) return null;
-  try {
-    const p = JSON.parse(Buffer.from(body.replace(/-/g,'+').replace(/_/g,'/'), 'base64').toString('utf8'));
-    return p.exp > Date.now() ? p : null;
-  } catch { return null; }
-}
-function getCookie(req, name) {
-  const m = (req.headers.cookie || '').split(';').map(x => x.trim()).find(x => x.startsWith(name + '='));
-  return m ? decodeURIComponent(m.slice(name.length + 1)) : null;
-}
-function setSession(res, p) {
-  res.setHeader('Set-Cookie', `kayan_session=${makeToken(p)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}`);
-}
-function getSession(req) {
-  const key = req.headers['x-service-key'];
-  if (SERVICE_KEY && key && key.length === SERVICE_KEY.length && crypto.timingSafeEqual(Buffer.from(key), Buffer.from(SERVICE_KEY))) return { role: 'service', name: 'مكتب كيان وبناء' };
-  return readToken(getCookie(req, 'kayan_session'));
-}
-// مسارات بدون تسجيل دخول
-const PUBLIC_API = ['/api/login', '/api/logout', '/api/ping', '/api/status', '/api/config-light'];
-// مسارات للمالك والمدير فقط
-const ADMIN_API = ['/api/passwords', '/api/restore', '/api/backup', '/api/backups/create', '/api/backups/send-email', '/api/accountants', '/api/accountant'];
-const isAdminPath = (p, method) => ADMIN_API.includes(p) && (method !== 'GET' || p === '/api/backup') || p.startsWith('/api/backups/restore/');
-
 function generateExcel(dbData) {
   const supMap = {};
   dbData.supervisors.forEach(s => supMap[s.id] = s.name);
@@ -448,7 +404,7 @@ const server = http.createServer(async (req, res) => {
  try {
   const { pathname } = url.parse(req.url);
   if (req.method === 'OPTIONS') {
-    res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET,POST,DELETE,PATCH', 'Access-Control-Allow-Headers': 'Content-Type, X-Service-Key' });
+    res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET,POST,DELETE,PATCH', 'Access-Control-Allow-Headers': 'Content-Type' });
     return res.end();
   }
   if (!db && pathname.startsWith('/api/') && pathname !== '/api/ping') {
@@ -459,13 +415,12 @@ const server = http.createServer(async (req, res) => {
     try {
       const { role, password, supId } = await parseBody(req);
       const data = await loadDB();
-      const ok = p => { setSession(res, p); return sendJSON(res, p); };
       if (role === 'owner') {
-        if ((password||'').trim() === ((data.ownerPassword || 'owner123')).trim()) return ok({ ok: true, role: 'owner', name: 'المالك' });
+        if ((password||'').trim() === ((data.ownerPassword || 'owner123')).trim()) return sendJSON(res, { ok: true, role: 'owner', name: 'المالك' });
         return sendJSON(res, { ok: false, error: 'كلمة المرور خاطئة' }, 401);
       }
       if (role === 'manager') {
-        if ((password||'').trim() === (data.managerPassword||'').trim()) return ok({ ok: true, role: 'manager', name: 'المدير' });
+        if ((password||'').trim() === (data.managerPassword||'').trim()) return sendJSON(res, { ok: true, role: 'manager', name: 'المدير' });
         return sendJSON(res, { ok: false, error: 'كلمة المرور خاطئة' }, 401);
       }
       if (role === 'accountant') {
@@ -477,14 +432,14 @@ const server = http.createServer(async (req, res) => {
           accountants.push({id:'acc_1', name:cfg.accountant.name||'إسلام', password:cfg.accountant.password||'i1234', permissions:['txns','reports','transfer','labor-mgr','returns','inventory-mgr','ext-workers']});
         }
         const acc = accountants.find(a=>(a.password||'').trim()===(password||'').trim());
-        if(acc) return ok({ ok: true, role: 'accountant', name: acc.name, accId: acc.id, permissions: acc.permissions||[] });
+        if(acc) return sendJSON(res, { ok: true, role: 'accountant', name: acc.name, accId: acc.id, permissions: acc.permissions||[] });
         return sendJSON(res, { ok: false, error: 'كلمة المرور خاطئة' }, 401);
       }
       if (role === 'supervisor') {
         const sup = data.supervisors.find(s => s.id === parseInt(supId));
         if (!sup) return sendJSON(res, { ok: false, error: 'المشرف غير موجود' }, 404);
         if ((sup.password||'').trim() !== (password||'').trim()) return sendJSON(res, { ok: false, error: 'كلمة المرور خاطئة' }, 401);
-        return ok({ ok: true, role: 'supervisor', name: sup.name, supId: sup.id, budget: sup.budget });
+        return sendJSON(res, { ok: true, role: 'supervisor', name: sup.name, supId: sup.id, budget: sup.budget });
       }
       return sendJSON(res, { ok: false, error: 'بيانات خاطئة' }, 400);
     } catch(e){ return sendJSON(res, { error: e.message }, 500); }
@@ -494,36 +449,12 @@ const server = http.createServer(async (req, res) => {
     const entryCount = db ? await db.collection('entries').countDocuments().catch(()=>-1) : -1;
     return sendJSON(res, { mongo: !!db, hasCfg: !!cfg, supervisors: cfg?.supervisors?.length || 0, entries: entryCount, mongoUri: process.env.MONGO_URI ? 'env' : 'hardcoded' });
   }
-  if (pathname === '/api/logout') {
-    res.setHeader('Set-Cookie', 'kayan_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0');
-    return sendJSON(res, { ok: true });
-  }
-  // ── 🔒 بوابة الحماية: أي طلب لـ /api يحتاج تسجيل دخول ──
-  if (pathname.startsWith('/api/') && !PUBLIC_API.includes(pathname)) {
-    const session = getSession(req);
-    if (!session) {
-      // قبل تسجيل الدخول: شاشة الدخول تحتاج أسماء المشرفين فقط — بدون أي أرقام أو فواتير
-      if (req.method === 'GET' && pathname === '/api/db') {
-        const cfg0 = await db.collection('config').findOne({_id:'main'}).catch(()=>null);
-        return sendJSON(res, { supervisors: (cfg0?.supervisors||[]).map(s=>({ id: s.id, name: s.name, budget: 0, visa: '' })), projects: [], entries: [], companyWorkers: [], laborRates: cfg0?.laborRates || { company: 100, external: 150 }, accountants: [], nextId: 1, loginRequired: true });
-      }
-      if (req.method === 'GET' && pathname === '/api/contracts') return sendJSON(res, { contracts: [] });
-      if (req.method === 'GET' && pathname === '/api/sales') return sendJSON(res, { sales: [] });
-      if (req.method === 'GET' && pathname === '/api/sales-returns') return sendJSON(res, { returns: [] });
-      return sendJSON(res, { error: 'انتهت الجلسة — سجّل خروج ثم دخول مرة أخرى', loginRequired: true }, 401);
-    }
-    if (session.role === 'service' && (req.method !== 'GET' || pathname === '/api/backup' || pathname.startsWith('/api/backups')))
-      return sendJSON(res, { error: 'مفتاح الموظفين الافتراضيين للقراءة فقط' }, 403);
-    if (session.role !== 'service' && isAdminPath(pathname, req.method) && !['owner', 'manager'].includes(session.role))
-      return sendJSON(res, { error: 'هذه العملية للمالك أو المدير فقط' }, 403);
-    req.session = session;
-  }
   // Config light - no entries, just supervisors/projects/rates
   if (pathname === '/api/config-light' && req.method === 'GET') {
     try {
       const cfg = await db.collection('config').findOne({_id:'main'});
       return sendJSON(res, {
-        supervisors: (cfg?.supervisors||[]).map(s=>({ id: s.id, name: s.name, budget: getSession(req) ? s.budget : 0, visa: s.visa || '' })),
+        supervisors: cfg?.supervisors||[],
         projects: cfg?.projects||[],
         laborRates: cfg?.laborRates||{},
         companyWorkers: cfg?.companyWorkers||[],
@@ -556,7 +487,6 @@ const server = http.createServer(async (req, res) => {
       if(accs2.length===0 && cfg2?.accountant) accs2.push({id:'acc_1',name:cfg2.accountant.name||'إسلام',permissions:['txns','reports','transfer','labor-mgr','returns','inventory-mgr','ext-workers']});
       const safe = { ...data, supervisors: data.supervisors.map(s => ({ id: s.id, name: s.name, budget: s.budget, visa: s.visa || '' })), laborRates: data.laborRates || { company: 100, external: 150 }, companyWorkers: data.companyWorkers || [], accountants: accs2.map(a=>({id:a.id,name:a.name,permissions:a.permissions||[]})) };
       delete safe.managerPassword;
-      delete safe.ownerPassword; // 🔒 لا ترسل كلمات المرور للمتصفح أبداً
       return sendJSON(res, safe);
     } catch(e){ return sendJSON(res, { error: e.message }, 500); }
   }
